@@ -127,6 +127,10 @@ void Qwen3_5::net_launch(const bm_net_info_t *net,
                                    net->input_num, out_tensors.data(),
                                    net->output_num, true, false);
   assert(ret);
+  // launch is async (see bmrt_launch_tensor_ex contract); wait so that the
+  // following d2d/d2s copies and launches see the result. Required on CV84X6
+  // when several processes share the TPU without core affinity.
+  bm_thread_sync(bm_handle);
 }
 
 void Qwen3_5::net_launch_decode(int idx, int kv_offset,
@@ -158,6 +162,9 @@ void Qwen3_5::d2d(bm_device_mem_t &dst, bm_device_mem_t &src, int offset,
     size = bm_mem_get_device_size(src);
   }
   bm_memcpy_d2d_byte(bm_handle, dst, offset, src, 0, size);
+  // bm_memcpy_d2d_* only post the copy kernel on CV84X6; wait before the next
+  // launch or copy reads the destination tensor.
+  bm_thread_sync(bm_handle);
 }
 
 void Qwen3_5::clear_history() {
@@ -500,6 +507,7 @@ void Qwen3_5::forward_vit(const float *pixel_values,
       assert(it->second.num_tokens == hw / 4);
       bm_memcpy_d2d_byte(bm_handle, dev_buffer, dst_offset, it->second.mem, 0,
                         it->second.num_tokens * HIDDEN_SIZE * sizeof(uint16_t));
+      bm_thread_sync(bm_handle);
       return;
     }
   }
@@ -549,6 +557,7 @@ void Qwen3_5::forward_vit(const float *pixel_values,
   // place the freshly computed image embeddings into dev_buffer (as before)
   bm_memcpy_d2d_byte(bm_handle, dev_buffer, dst_offset,
                      out_tensors[0].device_mem, 0, vit_size);
+  bm_thread_sync(bm_handle);
 
   // ===== store the result into the ViT cache for future reuse =====
   if (!cache_key.empty() && vit_cache_cap > 0) {
@@ -570,6 +579,7 @@ void Qwen3_5::forward_vit(const float *pixel_values,
     assert(BM_SUCCESS == ret);
     bm_memcpy_d2d_byte(bm_handle, entry.mem, 0, out_tensors[0].device_mem, 0,
                        vit_size);
+    bm_thread_sync(bm_handle);
     entry.num_tokens = hw / 4;
     vit_cache[cache_key] = entry;
     vit_cache_order.push_back(cache_key);
@@ -622,6 +632,7 @@ void Qwen3_5::forward_vit_video(const float *pixel_values,
         int dst_offset = p_vit_offsets[i] * HIDDEN_SIZE * sizeof(uint16_t);
         bm_memcpy_d2d_byte(bm_handle, dev_buffer, dst_offset, it->second.mem,
                            (size_t)i * frame_size, frame_size);
+        bm_thread_sync(bm_handle);
       }
       return;
     }
@@ -701,9 +712,11 @@ void Qwen3_5::forward_vit_video(const float *pixel_values,
     // place the freshly computed patch embeddings into dev_buffer (as before)
     bm_memcpy_d2d_byte(bm_handle, dev_buffer, dst_offset,
                        out_tensors[0].device_mem, 0, frame_size);
+    bm_thread_sync(bm_handle);
     if (store) {
       bm_memcpy_d2d_byte(bm_handle, entry_mem, (size_t)i * frame_size,
                          out_tensors[0].device_mem, 0, frame_size);
+      bm_thread_sync(bm_handle);
     }
   }
   if (store) {
@@ -843,9 +856,11 @@ int Qwen3_5::forward_first(ArrayInt const &position_ids) {
       bm_memcpy_d2d_byte(bm_handle, past_key[idx], 0,
                          net_blocks[idx]->stages[0].output_mems[1], 0,
                          KV_BYTES * token_length);
+      bm_thread_sync(bm_handle);
       bm_memcpy_d2d_byte(bm_handle, past_value[idx], 0,
                          net_blocks[idx]->stages[0].output_mems[2], 0,
                          KV_BYTES * token_length);
+      bm_thread_sync(bm_handle);
     } else {
       // reuse key as conv state
       d2d(past_key[idx], net_blocks[idx]->stages[0].output_mems[1]);
@@ -904,6 +919,7 @@ int Qwen3_5::forward_first_with_kv(ArrayInt const &position_ids) {
         bm_memcpy_d2d_byte(bm_handle, in_tensors[0].device_mem, 0, dev_buffer,
                            t * HIDDEN_SIZE * sizeof(uint16_t),
                            cur_len * HIDDEN_SIZE * sizeof(uint16_t));
+        bm_thread_sync(bm_handle);
       } else {
         d2d(in_tensors[0].device_mem, out_mem, 0,
             cur_len * HIDDEN_SIZE * sizeof(uint16_t));
@@ -942,9 +958,11 @@ int Qwen3_5::forward_first_with_kv(ArrayInt const &position_ids) {
         bm_memcpy_d2d_byte(bm_handle, past_key[idx], offset,
                            net->stages[0].output_mems[1], 0,
                            KV_BYTES * cur_len);
+        bm_thread_sync(bm_handle);
         bm_memcpy_d2d_byte(bm_handle, past_value[idx], offset,
                            net->stages[0].output_mems[2], 0,
                            KV_BYTES * cur_len);
+        bm_thread_sync(bm_handle);
       } else {
         // reuse key as conv state
         d2d(past_key[idx], net->stages[0].output_mems[1]);
